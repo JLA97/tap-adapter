@@ -133,8 +133,11 @@ export default {
           return direct || '';
         };
         const canonicalUrl = (handle, id, fallback) => id && handle ? 'https://x.com/' + handle + '/status/' + id : fallback;
+        const ownTweetTexts = article => [...article.querySelectorAll('[data-testid="tweetText"]')]
+          .filter(text => text.closest('div[role="link"], article[data-testid="tweet"]') === article)
+          .map(text => clean(text.innerText)).filter(Boolean);
         const commentText = article => {
-          const tweetTexts = [...article.querySelectorAll('[data-testid="tweetText"]')].map(el => clean(el.innerText)).filter(Boolean);
+          const tweetTexts = ownTweetTexts(article);
           if (tweetTexts.length) return tweetTexts[0];
           const lines = linesOf(article.innerText);
           const handleIndex = lines.findIndex(line => /^@[A-Za-z0-9_]{1,15}$/.test(line));
@@ -143,13 +146,16 @@ export default {
           while (lines[cursor] === '·' || /^\\d+[smhd]$/.test(lines[cursor] || '') || isChromeLine(lines[cursor] || '')) cursor++;
           return clean(lines.slice(cursor).filter(line => !isCount(line) && !isChromeLine(line)).join('\\n'));
         };
-        const collectComments = (requestedId, commentsById) => {
-          [...document.querySelectorAll('article[data-testid="tweet"]')].forEach(article => {
+        const collectComments = (timeline, requestedId, commentsById) => {
+          const articles = [...timeline.querySelectorAll('article[data-testid="tweet"]')];
+          const focalIndex = articles.findIndex(article => articleStatusId(article) === requestedId);
+          if (focalIndex === -1) return;
+          for (const article of articles.slice(focalIndex + 1)) {
             const id = articleStatusId(article);
-            if (!id || id === requestedId || commentsById.has(id)) return;
+            if (!id || id === requestedId || commentsById.has(id)) continue;
             const user = parseUser(article);
             const text = commentText(article);
-            if (!text || !user.authorHandle) return;
+            if (!text || !user.authorHandle) continue;
             commentsById.set(id, {
               tweetId: id,
               authorName: user.authorName,
@@ -160,7 +166,7 @@ export default {
               inReplyToAuthorHandle: '',
               replyDepth: 0, // Rendered reply order does not establish a direct parent.
             });
-          });
+          }
         };
         const fetchCommentsFromApi = async tweetId => {
           try {
@@ -238,11 +244,13 @@ export default {
                 'x-twitter-client-language': 'en',
               },
             });
-            if (!response.ok) return [];
+            if (!response.ok) return null;
             const json = await response.json();
-            const entries = json?.data?.threaded_conversation_with_injections_v2?.instructions
-              ?.flatMap(instruction => instruction.entries || []) || [];
-            const comments = [];
+            const instructions = json?.data?.threaded_conversation_with_injections_v2?.instructions;
+            if (!Array.isArray(instructions)) return null;
+            const entries = instructions.flatMap(instruction => instruction.entries || []);
+            const comments = new Map();
+            const parents = new Map();
             const addTweet = tweet => {
               const result = tweet?.tweet_results?.result;
               const id = result?.rest_id;
@@ -250,9 +258,11 @@ export default {
               const legacy = result?.legacy || {};
               const rawText = result?.legacy?.full_text || result?.note_tweet?.note_tweet_results?.result?.text || '';
               const text = clean(rawText.replace(/^(@[A-Za-z0-9_]{1,15}\\s+)+/, ''));
-              if (!id || id === tweetId || !user?.screen_name || !text || comments.some(comment => comment.tweetId === id)) return;
+              if (!id || id === tweetId) return;
               const inReplyToTweetId = legacy.in_reply_to_status_id_str || '';
-              comments.push({
+              if (inReplyToTweetId) parents.set(id, inReplyToTweetId);
+              if (!user?.screen_name || !text || comments.has(id)) return;
+              comments.set(id, {
                 tweetId: id,
                 authorName: user.name || '',
                 authorHandle: user.screen_name,
@@ -267,9 +277,19 @@ export default {
               if (entry?.content?.itemContent) addTweet(entry.content.itemContent);
               (entry?.content?.items || []).forEach(item => addTweet(item?.item?.itemContent));
             });
-            return comments.slice(0, 10);
+            // The conversation response also contains the focal post's ancestors.
+            return [...comments.values()].filter(comment => {
+              const seen = new Set([comment.tweetId]);
+              let parent = comment.inReplyToTweetId;
+              while (parent && !seen.has(parent)) {
+                if (parent === tweetId) return true;
+                seen.add(parent);
+                parent = parents.get(parent);
+              }
+              return false;
+            }).slice(0, 10);
           } catch {
-            return [];
+            return null;
           }
         };
 
@@ -326,7 +346,7 @@ export default {
             title,
             text: bodyText,
             url,
-            comments: apiComments.slice(0, 10),
+            comments: apiComments || [],
           }];
         }
 
@@ -342,7 +362,7 @@ export default {
         if (!mainArticle) throw new Error('X post: requested post missing; refusing to substitute an unrelated post.');
 
         const mainUser = parseUser(mainArticle);
-        const mainTweetTexts = [...mainArticle.querySelectorAll('[data-testid="tweetText"]')].map(el => clean(el.innerText)).filter(Boolean);
+        const mainTweetTexts = ownTweetTexts(mainArticle);
         const lines = linesOf(mainArticle.innerText);
         const handleIndex = lines.findIndex(line => /^@[A-Za-z0-9_]{1,15}$/.test(line));
         if (handleIndex < 1) throw new Error('X post: author metadata missing.');
@@ -366,13 +386,14 @@ export default {
         const url = canonicalUrl(authorHandle, tweetId, requestedUrl);
         const apiComments = await fetchCommentsFromApi(tweetId);
         const commentsById = new Map();
-        if (!apiComments.length) {
-          collectComments(tweetId, commentsById);
+        if (!apiComments) {
+          const timeline = mainArticle.closest('[aria-label^="Timeline:"]') || document;
+          collectComments(timeline, tweetId, commentsById);
           const commentLoadDeadline = Date.now() + 7000;
           for (let i = 0; i < 40 && commentsById.size < 10 && Date.now() < commentLoadDeadline; i++) {
             window.scrollBy(0, Math.max(900, Math.floor(window.innerHeight * 0.85)));
             await sleep(350);
-            collectComments(tweetId, commentsById);
+            collectComments(timeline, tweetId, commentsById);
           }
         }
 
@@ -385,7 +406,7 @@ export default {
           title,
           text: mainText,
           url,
-          comments: apiComments.length ? apiComments : [...commentsById.values()].slice(0, 10),
+          comments: apiComments || [...commentsById.values()].slice(0, 10),
         }];
       })()`
     }

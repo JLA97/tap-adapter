@@ -27,6 +27,21 @@ test('Claude keeps listed external articles and follows API pagination',async()=
  const pages=[{items:[entry('external','2026-11-05',{externalUrl:'https://example.com/post',excerpt:paragraph,slug:null})],total:2},{items:[entry()],total:2}];
  const {items,calls}=await claudeRun({pages});assert.equal(items.length,3);assert.ok(items.some(x=>x.url==='https://example.com/post'));assert.equal(calls.filter(x=>x.startsWith('/api/')).length,2);assert.ok(!calls.includes('https://example.com/post'));
 });
+test('Claude fills a featured-only category from the local article sidebar', async () => {
+ const rows = await evaluate(claude, {
+   args: {days: 6, limit: 10},
+   document: parse('<main>' + card() + '</main>'),
+   fetch: async () => ({ok: true, json: async () => ({items: [], total: 0})}),
+ });
+ const code = claude.pipeline.find(step => step.foreach).foreach.steps[0].evaluate;
+ const body = '<main><article><h1>Featured article</h1>'
+   + '<div><span class="text-caption">Category</span><span><a>Product updates</a>, <a>Best practices</a></span></div>'
+   + '<div class="text-rich-text--article"><p>' + paragraph + '</p></div></article></main>';
+ const context = {DOMParser, URL, AbortSignal, TextDecoderStream, location: {origin: 'https://claude.com'}, fetch: async () => new Response(body)};
+ const read = item => vm.runInNewContext(render(code, {}, item), context);
+ assert.equal((await read(rows[0])).category, 'Product updates');
+ assert.equal((await read({...rows[0], category: 'Insights'})).category, 'Insights');
+});
 test('Claude includes Sunday, rejects a changed DOM and fails loudly on detail errors',async()=>{
  const {items}=await claudeRun({cards:card('sun','Nov 1, 2026'),pages:[{items:[entry('old','2026-10-31')],total:1}]});assert.equal(items.length,1);
  await assert.rejects(claudeRun({cards:''}),/cards missing/);

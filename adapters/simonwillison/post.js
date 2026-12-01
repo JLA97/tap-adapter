@@ -30,7 +30,8 @@ export default {
   const entry = document.querySelector('.entry.entryPage');
   if (!entry) throw new Error('Simon post: entry missing; check the URL or page markup.');
   const title = document.querySelector('meta[property="og:title"]')?.getAttribute('content') || entry.querySelector('h2, h1, .beat-title')?.textContent.trim() || '';
-  const date = entry.querySelector('.mobile-date, .mobile-date-eyebrow')?.textContent.trim() || '';
+  const date = entry.querySelector('.mobile-date, .mobile-date-eyebrow')?.textContent.trim()
+    .replace(/\\s+-\\s+Link Blog$/, '') || '';
   const tags = [...new Set([...document.querySelectorAll('a[rel="tag"]')].map(x => x.textContent.trim().split('\\n')[0].trim()))];
   const quote = entry.querySelector('.quote');
   const sourceUrl = quote?.querySelector('blockquote')?.getAttribute('cite') || quote?.querySelector('.cite a[href]')?.href || '';

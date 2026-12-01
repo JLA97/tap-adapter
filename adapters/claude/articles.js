@@ -198,7 +198,15 @@ export default {
     text.length > 40 && !/^(Thank|Oops|Try Claude|Download|Read more)/.test(text)
     && !text.includes('submission has been received'));
   if (!paragraph) throw new Error('Claude articles: substantive paragraph missing: ' + article.url);
-  return { ...fields, title, summary: paragraph.slice(0, 300) + (paragraph.length > 300 ? '...' : '') };
+  let category = fields.category;
+  if (!category) {
+    const root = doc.querySelector('main > article') || doc;
+    const label = [...root.querySelectorAll('.text-caption, .hero_blog_post_details_item .u-text-style-caption')]
+      .find(element => element.textContent.trim() === 'Category');
+    const value = label?.nextElementSibling;
+    category = value?.querySelector('a')?.textContent.trim() || value?.textContent.trim() || '';
+  }
+  return { ...fields, title, category, summary: paragraph.slice(0, 300) + (paragraph.length > 300 ? '...' : '') };
 })()`
           }
         ]

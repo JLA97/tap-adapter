@@ -3,13 +3,23 @@ import simonPost from '../adapters/simonwillison/post.js';import simonList from 
 const html=s=>new DOMParser().parseFromString('<html><body>'+s+'</body></html>','text/html');
 const compile=(a,args={})=>a.pipeline.find(x=>x.evaluate).evaluate.replace(/\$\{\{(.+?)\}\}/g,(_,expr)=>Function('args',`return (${expr})`)(args));
 const Clock=class extends Date{static now(){return Date.parse('2026-11-06T22:00:00+08:00');}};
-function run(a,{source='',args={},fetch,document=html(source),Date:DateClass=Clock}={}){return vm.runInNewContext(compile(a,args),{document,DOMParser,URL,Intl,Date:DateClass,AbortSignal,fetch,location:{href:'https://baoyu.io/',origin:'https://baoyu.io'},window:{location:{href:'https://example.com/'},scrollTo(){},scrollBy(){},innerHeight:1000},setTimeout:fn=>setTimeout(fn,0)});}
+function run(a,{source='',args={},fetch,document=html(source),Date:DateClass=Clock,location={href:'https://baoyu.io/',origin:'https://baoyu.io'}}={}){return vm.runInNewContext(compile(a,args),{document,DOMParser,URL,Intl,Date:DateClass,AbortSignal,fetch,location,window:{location:{href:'https://example.com/'},scrollTo(){},scrollBy(){},innerHeight:1000},setTimeout:fn=>setTimeout(fn,0)});}
 test('Simon release content is read after its leading date rather than returning empty',()=>{
  const [p]=run(simonPost,{source:'<meta property="og:title" content="Release: plugin"><div class="entry entryPage"><p class="mobile-date-eyebrow">4th November 2026</p><div class="beat"><div>Release: plugin</div><p>Important bug fix details.</p></div><div class="entryFooter">Footer noise</div></div>'});assert.ok(p.content.includes('Important bug fix'));assert.ok(!p.content.includes('Footer noise'));
 });
 test('Simon quotes and normal article paragraphs are retained; missing bodies fail',()=>{
  const [p]=run(simonPost,{source:'<meta property="og:title" content="Quote"><div class="entry entryPage"><p class="mobile-date">5th November 2026</p><div class="quote"><blockquote cite="https://example.com">A useful quotation.</blockquote><p class="cite">Author</p></div></div>'});assert.equal(p.type,'quote');assert.equal(p.sourceUrl,'https://example.com');assert.ok(p.content.includes('A useful quotation'));
  assert.throws(()=>run(simonPost),/entry missing/);
+});
+test('Simon link-blog detail keeps the publication date without its page-type label', () => {
+ const [item] = run(simonPost, {
+   source: '<meta property="og:title" content="Podcast"><div class="entry entryPage">'
+     + '<p class="mobile-date-eyebrow">29th November 2026 - Link Blog</p>'
+     + '<p><a href="https://example.com/podcast">Podcast</a>. The discussion is available now.</p></div>',
+ });
+ assert.equal(item.date, '29th November 2026');
+ assert.equal(item.type, 'article');
+ assert.match(item.content, /The discussion is available now/);
 });
 test('Simon finite feed detects insufficient history and decodes summary entities',()=>{
  const item=(id,date)=>`<entry><title>${id}</title><published>${date}</published><link rel="alternate" href="https://simonwillison.net/${id}/"/><summary>&lt;p&gt;Fish &amp;amp; chips&lt;/p&gt;</summary></entry>`;
@@ -50,8 +60,24 @@ test('WeChat removed/empty articles fail instead of returning successful empty c
  await assert.rejects(run(wechat,{source:'<h1 id="activity-name">Title</h1><div id="js_content"></div>'}),/body is empty/);
  const [p]=await run(wechat,{source:'<h1 id="activity-name">Title</h1><span id="js_name">Account</span><div id="js_content">Full body</div>'});assert.equal(p.bodyText,'Full body');
 });
-test('OpenAI detail retains list items, code blocks and table cells; broken pages fail',()=>{
- const [p]=run(openai,{source:'<main><time datetime="2026-10-23">Related article</time><h1>Article</h1><p class="text-meta">November 2, 2026</p><a href="/news/engineering/">Engineering</a><div data-toc-content><p>Intro</p><ul><li>Unique list detail</li></ul><pre>const a = 1;</pre><table><tr><td>Important cell</td></tr></table></div></main>'});assert.equal(p.date,'November 2, 2026');assert.ok(p.content.includes('- Unique list detail'));assert.ok(p.content.includes('```\nconst a = 1;\n```'));assert.ok(p.content.includes('| Important cell |'));assert.throws(()=>run(openai),/main content missing/);
+test('OpenAI detail retains list items, code blocks and table cells; broken pages fail',async()=>{
+ const [p]=await run(openai,{source:'<main><time datetime="2026-10-23">Related article</time><h1>Article</h1><p class="text-meta">November 2, 2026</p><a href="/news/engineering/">Engineering</a><div data-toc-content><p>Intro</p><ul><li>Unique list detail</li></ul><pre>const a = 1;</pre><table><tr><td>Important cell</td></tr></table></div></main>'});assert.equal(p.date,'November 2, 2026');assert.ok(p.content.includes('- Unique list detail'));assert.ok(p.content.includes('```\nconst a = 1;\n```'));assert.ok(p.content.includes('| Important cell |'));await assert.rejects(run(openai),/main content missing/);
+});
+test('OpenAI detail can read the same public article when the initial document has no article', async () => {
+ const location = new URL('https://openai.com/index/sample/?utm_source=example');
+ const source = '<form id="challenge-form"></form>';
+ const article = '<link rel="canonical" href="/index/sample/"><main><h1>Article</h1>'
+   + '<p class="text-meta">November 2, 2026</p><a href="/news/engineering/">Engineering</a>'
+   + '<div data-toc-content><p>Verified article body.</p></div></main>';
+ const [item] = await run(openai, {source, location, fetch: async path => {
+   assert.equal(path, location.pathname);
+   return {ok: true, url: 'https://openai.com/index/sample/', text: async () => article};
+ }});
+ assert.equal(item.url, 'https://openai.com/index/sample/');
+ assert.equal(item.category, 'Engineering');
+ assert.equal(item.content, 'Verified article body.');
+ await assert.rejects(run(openai, {source, location, fetch: async () => ({ok: false, status: 403})}), /HTTP 403/);
+ await assert.rejects(run(openai, {source, location, fetch: async () => ({ok: true, text: async () => source})}), /verification page/);
 });
 test('Claude detail retains pre/code content rather than recursing into an empty code leaf',()=>{
  const [p]=run(claude,{source:'<h1>Article</h1><script type="application/ld+json">{"@type":"Article","datePublished":"2026-11-02"}</script><div class="u-rich-text-blog"><p>Intro</p><pre><code>uniqueCode()</code></pre></div>'});assert.ok(p.content.includes('```\nuniqueCode()\n```'));
@@ -67,4 +93,54 @@ test('X Article missing view fails explicitly rather than silently returning no 
 test('X uses the main timestamp permalink instead of a quoted post and does not invent reply parents',async()=>{
  const source='<article data-testid="tweet"><a href="/quoted/status/999">Quoted post</a><div data-testid="User-Name"><div>Display</div><div>@person</div></div><a href="/person/status/123"><time>Now</time></a><div data-testid="tweetText">Requested body</div></article><article data-testid="tweet"><div data-testid="User-Name"><div>Reply</div><div>@reply</div></div><a href="/reply/status/456"><time>Now</time></a><div data-testid="tweetText">Rendered reply</div></article>';
  const [p]=await run(x,{source,args:{url:'https://x.com/person/status/123'},fetch:async()=>({ok:false})});assert.equal(p.tweetId,'123');assert.equal(p.text,'Requested body');assert.equal(p.comments.length,1);assert.equal(p.comments[0].inReplyToTweetId,'');assert.equal(p.comments[0].replyDepth,0);
+});
+
+const renderedTweet = (id, handle, content) =>
+ '<article data-testid="tweet"><div data-testid="User-Name"><div>Display</div><div>@' + handle + '</div></div>'
+ + '<a href="/' + handle + '/status/' + id + '"><time>Now</time></a>' + content + '</article>';
+const tweetText = text => '<div data-testid="tweetText">' + text + '</div>';
+
+test('X keeps quoted text and preceding posts out of the DOM fallback', async () => {
+ const source = '<div aria-label="Timeline: Conversation">'
+   + renderedTweet('100', 'ancestor', tweetText('Ancestor'))
+   + renderedTweet('123', 'person', tweetText('Requested body') + '<div role="link">' + tweetText('Quoted body') + '</div>')
+   + renderedTweet('124', 'reply', tweetText('Rendered reply')) + '</div>'
+   + renderedTweet('200', 'unrelated', tweetText('Unrelated post'));
+ const [item] = await run(x, {source, args: {url: 'https://x.com/person/status/123'}, fetch: async () => ({ok: false})});
+ assert.equal(item.text, 'Requested body');
+ assert.deepEqual(Array.from(item.comments, reply => reply.tweetId), ['124']);
+ assert.equal(item.comments[0].replyDepth, 0);
+});
+
+test('X uses the conversation parent chain to retain only replies to the focal post', async () => {
+ const apiItem = (id, parent) => ({tweet_results: {result: {
+   rest_id: id,
+   core: {user_results: {result: {core: {screen_name: 'participant'}}}},
+   legacy: {full_text: 'Reply text', in_reply_to_status_id_str: parent},
+ }}});
+ const entries = [
+   ['100', ''], ['110', '100'], ['126', '124'], ['124', '123'], ['125', '110'], ['127', '127'],
+ ].map(([id, parent]) => ({content: {itemContent: apiItem(id, parent)}}));
+ const response = {data: {threaded_conversation_with_injections_v2: {instructions: [{entries}]}}};
+ const document = html(renderedTweet('123', 'person', tweetText('Requested body')));
+ document.cookie = '';
+ const [item] = await run(x, {
+   document,
+   args: {url: 'https://x.com/person/status/123'},
+   fetch: async () => ({ok: true, json: async () => response}),
+ });
+ assert.deepEqual(Array.from(item.comments, reply => [reply.tweetId, reply.inReplyToTweetId, reply.replyDepth]),
+   [['126', '124', 2], ['124', '123', 1]]);
+});
+
+test('X keeps a verified empty reply set without using unrelated rendered posts', async () => {
+ const document = html(renderedTweet('123', 'person', tweetText('Requested body'))
+   + renderedTweet('124', 'unrelated', tweetText('Suggested post')));
+ document.cookie = '';
+ const response = {data: {threaded_conversation_with_injections_v2: {instructions: [{entries: []}]}}};
+ const [item] = await run(x, {
+   document, args: {url: 'https://x.com/person/status/123'},
+   fetch: async () => ({ok: true, json: async () => response}),
+ });
+ assert.equal(item.comments.length, 0);
 });

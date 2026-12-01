@@ -35,7 +35,7 @@ export default {
   columns: ['title', 'publishedDate', 'category', 'content'],
   examples: [
     { description: 'Fetch a managed agents blog post', args: { url: 'https://claude.com/blog/new-in-claude-managed-agents' } },
-    { description: 'Fetch a Claude Code blog post', args: { url: 'https://claude.com/blog/claude-code-best-practices' } },
+    { description: 'Fetch a best practices article', args: { url: 'https://claude.com/resources/articles/building-agents-when-to-fold-subagents-into-your-main-agent-loop' } },
   ],
   pipeline: [
     {

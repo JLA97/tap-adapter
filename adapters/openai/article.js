@@ -41,13 +41,25 @@ export default {
       "navigate": "${{ args.url }}"
     },
     {
-      "evaluate": `(() => {
-  const main = document.querySelector('main');
-  if (!main) throw new Error('OpenAI article: main content missing: '+location.href);
+      "evaluate": `(async () => {
+  let page = document;
+  let pageUrl = location.href;
+  let main = page.querySelector('main');
+  if (!main && location.origin === 'https://openai.com') {
+    const response = await fetch(location.pathname, {signal: AbortSignal.timeout(12000)});
+    if (!response.ok) throw new Error('OpenAI article: HTTP '+response.status+': '+pageUrl);
+    page = new DOMParser().parseFromString(await response.text(), 'text/html');
+    pageUrl = response.url || pageUrl;
+    main = page.querySelector('main');
+  }
+  if (!main && page.querySelector('#challenge-form, script[src*="challenge-platform"]'))
+    throw new Error('OpenAI article: verification page instead of article: '+pageUrl);
+  if (!main) throw new Error('OpenAI article: main content missing: '+pageUrl);
   const title = main.querySelector('h1')?.textContent.trim() || '';
-  const date = document.querySelector('meta[property="article:published_time"]')?.getAttribute('content') || [...main.querySelectorAll('p.text-meta')].find(x=>/^[A-Z][a-z]+ \\d{1,2}, \\d{4}$/.test(x.textContent.trim()))?.textContent.trim() || main.querySelector('header time')?.getAttribute('datetime') || '';
+  const date = page.querySelector('meta[property="article:published_time"]')?.getAttribute('content') || [...main.querySelectorAll('p.text-meta')].find(x=>/^[A-Z][a-z]+ \\d{1,2}, \\d{4}$/.test(x.textContent.trim()))?.textContent.trim() || main.querySelector('header time')?.getAttribute('datetime') || '';
   const category = main.querySelector('a[href*="/news/"]')?.textContent.trim() || '';
-  const url = document.querySelector('link[rel="canonical"]')?.href || document.querySelector('meta[property="og:url"]')?.getAttribute('content') || location.href;
+  const canonical = page.querySelector('link[rel="canonical"]')?.getAttribute('href') || page.querySelector('meta[property="og:url"]')?.getAttribute('content');
+  const url = canonical ? new URL(canonical, pageUrl).href : pageUrl;
   const parts=[];let stopped=false;
   const visit = el => {
     if(stopped)return;
@@ -66,7 +78,7 @@ export default {
   const roots=[...main.querySelectorAll('[data-toc-content]')].filter(x=>!x.parentElement.closest('[data-toc-content]'));
   for(const root of roots.length?roots:[main])visit(root);
   const content=parts.filter(Boolean).join('\\n\\n');
-  if(!title||!date||!Number.isFinite(Date.parse(date))||!content)throw new Error('OpenAI article: title, publication date or body missing: '+location.href);
+  if(!title||!date||!Number.isFinite(Date.parse(date))||!content)throw new Error('OpenAI article: title, publication date or body missing: '+pageUrl);
   return [{title,date,category,url,content}];
 })()
 `
