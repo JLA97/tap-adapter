@@ -41,6 +41,15 @@ resource URLs. `tap anthropic article --url <article-url>` supports the current
 semantic article body and date as well as the legacy body markup; it raises an
 error if extraction fails rather than returning an empty successful article.
 
+## X Articles
+
+`tap x tweet --url https://x.com/Shijie_MiniMax/article/2135958034560291222`
+requires TAP 0.1.9 or later for `navigate.headers` and `browser.userAgent` support.
+The adapter uses the current Chrome version and platform, replacing the
+`HeadlessChrome/` product name with `Chrome/` for the initial X document.
+It reads current and legacy article layouts directly from X, including
+background tabs. Comments may be unavailable in signed-out sessions.
+
 ## Regression tests
 
 ```bash

@@ -144,3 +144,76 @@ test('X keeps a verified empty reply set without using unrelated rendered posts'
  });
  assert.equal(item.comments.length, 0);
 });
+
+test('X keeps a rendered article on the browser path', async () => {
+  const source = '<div data-testid="twitterArticleReadView"><div data-testid="twitter-article-title">Title</div>'
+    + '<div data-testid="UserAvatar-Container-person"></div><a href="/person">Person</a>'
+    + '<div data-testid="longformRichTextComponent">Rendered body</div></div>';
+  const [post] = await run(x, {source, args: {url: 'https://x.com/person/article/123'}});
+  assert.equal(post.text, 'Rendered body');
+  assert.equal(post.authorHandle, 'person');
+  assert.equal(post.authorName, 'Person');
+});
+
+const articleUrl = 'https://x.com/Person/article/2135958034560291222';
+const articleParts = '<h1 data-article-part="title">Article title</h1>'
+  + '<div data-article-part="byline"><a href="/Person">Writer</a><div>@Person</div></div>'
+  + '<div data-article-part="body"><p>Opening</p><p>Closing</p></div>'
+  + '<section>More articles</section>';
+
+test('X derives its navigation UA from the connected browser', () => {
+  const { navigate } = x.pipeline[0];
+  assert.equal(navigate.url, '${{ args.url }}');
+  const expression = navigate.headers['User-Agent'].slice(3, -2);
+  const renderUA = Function('browser', 'return (' + expression + ')');
+  for (const product of ['Chrome', 'HeadlessChrome']) {
+    const userAgent = 'Mozilla/5.0 (Platform) ' + product + '/172.0.42.1 Safari/537.36';
+    assert.equal(renderUA({ userAgent }), 'Mozilla/5.0 (Platform) Chrome/172.0.42.1 Safari/537.36');
+  }
+});
+
+test('X reads the visible article parts and keeps controls out of the body', async () => {
+  const [post] = await run(x, {
+    source: articleParts, args: {url: articleUrl + '?s=20#fragment'}, location: new URL(articleUrl),
+  });
+  assert.equal(post.authorName, 'Writer');
+  assert.equal(post.authorHandle, 'Person');
+  assert.equal(post.title, 'Article title');
+  assert.equal(post.text.replace(/\s+/g, ' '), 'Opening Closing');
+  assert.equal(post.url, 'https://x.com/Person/status/2135958034560291222');
+});
+
+test('X measures hidden article content without including styles and restores the wrapper', async () => {
+  const document = html('<div hidden="until-found">' + articleParts + '</div>');
+  const wrapper = document.querySelector('[hidden]');
+  const body = document.querySelector('[data-article-part="body"]');
+  // linkedom has no layout engine. Model Chrome's innerText for an unrendered subtree.
+  Object.defineProperty(body, 'innerText', {
+    get: () => wrapper.hasAttribute('hidden') ? '/* CSS */OpeningClosing' : 'Opening\n\nClosing',
+  });
+  const [post] = await run(x, {document, args: {url: articleUrl}, location: new URL(articleUrl)});
+  assert.equal(post.text, 'Opening\n\nClosing');
+  assert.equal(wrapper.getAttribute('hidden'), 'until-found');
+});
+
+test('X restores hidden markup even when reading the body fails', async () => {
+  const document = html('<div hidden>' + articleParts + '</div>');
+  const wrapper = document.querySelector('[hidden]');
+  Object.defineProperty(document.querySelector('[data-article-part="body"]'), 'innerText', {
+    get() { throw new Error('layout error'); },
+  });
+  await assert.rejects(run(x, {document, args: {url: articleUrl}}), /layout error/);
+  assert.ok(wrapper.hasAttribute('hidden'));
+});
+
+test('X refuses a different article after a redirect', async () => {
+  await assert.rejects(run(x, {
+    source: articleParts, args: {url: articleUrl}, location: new URL('https://x.com/Person/article/999'),
+  }), /article ID mismatch/);
+});
+
+test('X reports a Chrome navigation failure directly', async () => {
+  await assert.rejects(run(x, {
+    source: 'HTTP ERROR 403', args: {url: articleUrl}, location: new URL('chrome-error://chromewebdata/'),
+  }), /HTTP ERROR 403/);
+});

@@ -103,7 +103,12 @@ export default {
   columns: ['authorHandle', 'title', 'text', 'comments', 'url'],
   pipeline: [
     {
-      "navigate": "${{ args.url }}"
+      navigate: {
+        url: '${{ args.url }}',
+        headers: {
+          'User-Agent': '${{ browser.userAgent.replace("HeadlessChrome/", "Chrome/") }}',
+        },
+      },
     },
     {
       "evaluate": `(async () => {
@@ -293,59 +298,65 @@ export default {
           }
         };
 
-        const isArticle = /\\/article\\//.test(requestedUrl);
-        // article URL 用 /article/<id>，status URL 用 /status/<id>；statusId 只认 /status/，这里兼容两种
-        const requestedId = statusId(requestedUrl) || (requestedUrl.match(/\\/article\\/(\\d+)/) || [])[1] || '';
+        const [, , kind, requestedId] = new URL(requestedUrl).pathname.split('/');
+        if (!/^\\d+$/.test(requestedId)) throw new Error('X: expected a numeric post ID.');
 
-        if (isArticle) {
-          // ===== Article 分支：article 本体不在 <article> 标签里，用专用 testid 提取 =====
+        if (kind === 'article') {
+          if (location.protocol === 'chrome-error:') {
+            const reason = document.body.innerText.match(/HTTP ERROR [0-9]{3}|ERR_[A-Z_]+/)?.[0] || 'navigation failed';
+            const hint = reason.includes('403') ? ' Try headed mode (--headed) and check access to X.' : '';
+            throw new Error('X Article: ' + reason + '.' + hint);
+          }
+
+          // X exposes article parts on the current reader and test IDs on the older reader.
+          // In a background tab X can leave the server-rendered article in a hidden
+          // wrapper. innerText then includes CSS and scripts and loses paragraph breaks.
+          // Measure synchronously and restore the wrapper before yielding to the page.
+          const readParts = (view, body) => {
+            const wrapper = body.closest('[hidden]');
+            const hidden = wrapper?.getAttribute('hidden');
+            if (wrapper) wrapper.removeAttribute('hidden');
+            try {
+              const title = clean(view.querySelector('[data-article-part="title"], [data-testid="twitter-article-title"]')?.innerText);
+              const byline = view.querySelector('[data-article-part="byline"]');
+              const authorHandle = byline
+                ? linesOf(byline.innerText).find(line => /^@[A-Za-z0-9_]{1,15}$/.test(line))?.slice(1)
+                : view.querySelector('[data-testid^="UserAvatar-Container-"]')?.getAttribute('data-testid').slice('UserAvatar-Container-'.length);
+              const authorName = authorHandle
+                ? [...(byline || view).querySelectorAll('a[href="/' + authorHandle + '"]')]
+                    .filter(a => !body.contains(a))
+                    .map(a => clean(a.innerText))
+                    .find(t => t && t !== '@' + authorHandle) || ''
+                : '';
+
+              let text = body.innerText;
+              for (const tweet of body.querySelectorAll('article[data-testid="tweet"], [data-testid="simpleTweet"]')) {
+                text = text.replace(tweet.innerText, '');
+              }
+              return { title, authorHandle: authorHandle || '', authorName, text: clean(text.replace(/\\n{3,}/g, '\\n\\n')) };
+            } finally {
+              if (wrapper) wrapper.setAttribute('hidden', hidden);
+            }
+          };
+          let parts;
           for (let i = 0; i < 24; i++) {
-            if (document.querySelector('[data-testid="twitterArticleReadView"]') &&
-                document.querySelector('[data-testid="twitter-article-title"]')) break;
+            const readView = document.querySelector('[data-testid="twitterArticleReadView"]') || document;
+            const richView = readView.querySelector('[data-article-part="body"], [data-testid="longformRichTextComponent"], [data-testid="twitterArticleRichTextView"]');
+            if (richView) parts = readParts(readView, richView);
+            if (parts?.title && parts.text) break;
             await sleep(500);
           }
-          const readView = document.querySelector('[data-testid="twitterArticleReadView"]');
-          if (!readView) throw new Error('X Article: reading view missing; check login, availability or page markup.');
+          if (!parts) throw new Error('X Article: reading view missing; check login or availability.');
+          if (!parts.title || !parts.text) throw new Error('X Article: title/body missing or still loading.');
+          const canonical = document.querySelector('link[rel="canonical"]')?.href || location.href;
+          const pageId = new URL(canonical, location.href).pathname.match(/\\/(?:article|status)\\/(\\d+)/)?.[1];
+          if (pageId && pageId !== requestedId) throw new Error('X Article: requested article ID mismatch.');
 
-          const title = clean(readView.querySelector('[data-testid="twitter-article-title"]')?.innerText || '');
-
-          // 作者 handle：UserAvatar-Container-<handle>
-          const authorAvatar = readView.querySelector('[data-testid^="UserAvatar-Container-"]');
-          const authorHandle = authorAvatar?.getAttribute('data-testid')
-            .replace('UserAvatar-Container-', '') || '';
-
-          // 嵌入推文（article 本体正文里引用的推文）必须从正文和作者查找中剔除
-          const embedded = [...readView.querySelectorAll('article[data-testid="tweet"], [data-testid="simpleTweet"]')];
-          const embeddedSet = new Set(embedded);
-          const inEmbedded = el => { let p = el; while (p) { if (embeddedSet.has(p)) return true; p = p.parentElement; } return false; };
-
-          // 作者名：用 handle 反查 a[href="/<handle>"]，排除嵌入推文，取非 @handle 文本
-          const authorName = authorHandle
-            ? [...readView.querySelectorAll('a[href="/' + authorHandle + '"]')]
-                .filter(a => !inEmbedded(a))
-                .map(a => clean(a.innerText))
-                .find(t => t && t !== '@' + authorHandle) || ''
-            : '';
-
-          // 正文：richView 文本剔除嵌入推文
-          const richView = readView.querySelector('[data-testid="longformRichTextComponent"]') ||
-                           readView.querySelector('[data-testid="twitterArticleRichTextView"]');
-          let bodyText = richView?.innerText || '';
-          embedded.forEach(el => { bodyText = bodyText.replace(el.innerText, ''); });
-          bodyText = clean(bodyText.replace(/\\n{3,}/g, '\\n\\n'));
-
-          if (!title || !bodyText) throw new Error('X Article: title/body missing or still loading.');
-          const tweetId = requestedId;
-          const url = canonicalUrl(authorHandle, tweetId, requestedUrl);
-          const apiComments = await fetchCommentsFromApi(tweetId);
-
+          const apiComments = await fetchCommentsFromApi(requestedId);
           return [{
-            tweetId,
-            authorName,
-            authorHandle,
-            title,
-            text: bodyText,
-            url,
+            tweetId: requestedId,
+            ...parts,
+            url: canonicalUrl(parts.authorHandle, requestedId, requestedUrl),
             comments: apiComments || [],
           }];
         }
