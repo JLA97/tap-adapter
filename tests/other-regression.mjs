@@ -3,7 +3,13 @@ import simonPost from '../adapters/simonwillison/post.js';import simonList from 
 const html=s=>new DOMParser().parseFromString('<html><body>'+s+'</body></html>','text/html');
 const compile=(a,args={})=>a.pipeline.find(x=>x.evaluate).evaluate.replace(/\$\{\{(.+?)\}\}/g,(_,expr)=>Function('args',`return (${expr})`)(args));
 const Clock=class extends Date{static now(){return Date.parse('2026-11-06T22:00:00+08:00');}};
-function run(a,{source='',args={},fetch,document=html(source),Date:DateClass=Clock,location={href:'https://baoyu.io/',origin:'https://baoyu.io'}}={}){return vm.runInNewContext(compile(a,args),{document,DOMParser,URL,Intl,Date:DateClass,AbortSignal,fetch,location,window:{location:{href:'https://example.com/'},scrollTo(){},scrollBy(){},innerHeight:1000},setTimeout:fn=>setTimeout(fn,0)});}
+function run(a,{source='',args={},fetch,document=html(source),Date:DateClass=Clock,location}={}){
+ if (a === x) {
+   args = {...Object.fromEntries(x.args.map(arg=>[arg.name,arg.default])),...args};
+   location ??= new URL(args.url);
+ }
+ location ??= {href:'https://baoyu.io/',origin:'https://baoyu.io'};
+ return vm.runInNewContext(compile(a,args),{document,DOMParser,URL,Intl,Date:DateClass,AbortSignal,fetch,location,window:{location:{href:'https://example.com/'},scrollTo(){},scrollBy(){},innerHeight:1000},setTimeout:fn=>setTimeout(fn,0)});}
 test('Simon release content is read after its leading date rather than returning empty',()=>{
  const [p]=run(simonPost,{source:'<meta property="og:title" content="Release: plugin"><div class="entry entryPage"><p class="mobile-date-eyebrow">4th November 2026</p><div class="beat"><div>Release: plugin</div><p>Important bug fix details.</p></div><div class="entryFooter">Footer noise</div></div>'});assert.ok(p.content.includes('Important bug fix'));assert.ok(!p.content.includes('Footer noise'));
 });
@@ -92,7 +98,7 @@ test('X Article missing view fails explicitly rather than silently returning no 
 
 test('X uses the main timestamp permalink instead of a quoted post and does not invent reply parents',async()=>{
  const source='<article data-testid="tweet"><a href="/quoted/status/999">Quoted post</a><div data-testid="User-Name"><div>Display</div><div>@person</div></div><a href="/person/status/123"><time>Now</time></a><div data-testid="tweetText">Requested body</div></article><article data-testid="tweet"><div data-testid="User-Name"><div>Reply</div><div>@reply</div></div><a href="/reply/status/456"><time>Now</time></a><div data-testid="tweetText">Rendered reply</div></article>';
- const [p]=await run(x,{source,args:{url:'https://x.com/person/status/123'},fetch:async()=>({ok:false})});assert.equal(p.tweetId,'123');assert.equal(p.text,'Requested body');assert.equal(p.comments.length,1);assert.equal(p.comments[0].inReplyToTweetId,'');assert.equal(p.comments[0].replyDepth,0);
+ const [p]=await run(x,{source,args:{url:'https://x.com/person/status/123'},fetch:async()=>({ok:false})});assert.equal(p.tweetId,'123');assert.equal(p.text,'Requested body');assert.equal(p.comments.length,1);assert.equal(p.comments[0].inReplyToTweetId,null);assert.equal(p.comments[0].replyDepth,0);
 });
 
 const renderedTweet = (id, handle, content) =>
@@ -163,7 +169,10 @@ const articleParts = '<h1 data-article-part="title">Article title</h1>'
 
 test('X derives its navigation UA from the connected browser', () => {
   const { navigate } = x.pipeline[0];
-  assert.equal(navigate.url, '${{ args.url }}');
+  const renderUrl = Function('args', 'return (' + navigate.url.slice(3, -2) + ')');
+  assert.equal(renderUrl({url:articleUrl}), articleUrl.replace('/article/', '/status/'));
+  assert.equal(renderUrl({url:'https://x.com/a/status/123'}), 'https://x.com/a/status/123');
+  assert.throws(()=>renderUrl({url:'https://example.org/a/status/123'}), /Invalid X/);
   const expression = navigate.headers['User-Agent'].slice(3, -2);
   const renderUA = Function('browser', 'return (' + expression + ')');
   for (const product of ['Chrome', 'HeadlessChrome']) {

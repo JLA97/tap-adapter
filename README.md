@@ -41,14 +41,34 @@ resource URLs. `tap anthropic article --url <article-url>` supports the current
 semantic article body and date as well as the legacy body markup; it raises an
 error if extraction fails rather than returning an empty successful article.
 
-## X Articles
+## X timeline and posts
 
-`tap x tweet --url https://x.com/Shijie_MiniMax/article/2135958034560291222`
-requires TAP 0.1.9 or later for `navigate.headers` and `browser.userAgent` support.
-The adapter uses the current Chrome version and platform, replacing the
-`HeadlessChrome/` product name with `Chrome/` for the initial X document.
-It reads current and legacy article layouts directly from X, including
-background tabs. Comments may be unavailable in signed-out sessions.
+Requires TAP 0.1.10 or later, Chrome with CDP focus emulation and an X session
+in the TAP browser profile. Sign in using `tap browser start --headed` if
+needed. For an already running browser, use `tap browser restart --headed`
+after finishing other work, then `tap browser restart` to return to headless mode.
+
+```bash
+tap x feed --tab for-you --limit 100
+tap x feed --tab following --limit 30 --include-reposts false
+tap x tweet --url https://x.com/Shijie_MiniMax/article/2135958034560291222 --mode dom --comment-limit 8
+tap schema x tweet
+```
+
+Both commands declare `browser: { active: true }`. They run in temporary
+background tabs, without selecting another tab or launching a helper.
+Navigation uses the connected browser's platform and Chrome version, normalizing
+`HeadlessChrome/` to `Chrome/` for the initial document. The feed reads the
+rendered timeline in first-seen order. The limit is a ceiling, subject to
+available content and the scroll budget. Selecting a timeline may change the
+last tab remembered by X.
+
+Use `--mode dom` for rendered content only. The default `auto` mode retains
+the older X comment request with DOM fallback. Use `--comment-limit 0` to skip
+comments or `--include-thread true` for numbered author continuations. Article
+links open the equivalent status page for engagement and replies. The adapter
+also supports standalone readers. Unavailable counts and unknown parents are
+null. Relative dates and last-edit labels never imply an exact publication time.
 
 ## Regression tests
 
