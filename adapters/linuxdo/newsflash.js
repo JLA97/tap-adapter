@@ -1,36 +1,134 @@
-// TAP scopes navigate.headers to the initial document, including JSON documents.
-// Navigate each page directly so that the same headers apply to every list request.
-const headers = {
-  'Accept-Language': 'zh-CN,zh;q=0.9',
-  'User-Agent': '${{ browser.userAgent.replace("HeadlessChrome/", "Chrome/") }}',
-};
+// Keep the browser's own identity. The first response is a document; subsequent
+// requests need the response status and cursor, which browserFetch discards.
+const endpoint = 'https://linux.do/c/news/34.json?order=created';
+const openList = { navigate: {
+  url: endpoint + '${{ args.page ? "&page=" + args.page : "" }}',
+  headers: { 'Accept-Language': 'zh-CN,zh;q=0.9' },
+} };
 
-const readPage = `(() => {
+// Some gateway pages reload themselves. Leave that document before waiting,
+// otherwise Chrome can destroy the pending evaluation and its diagnostics.
+const responseChecks = `
+  const isChallenge = (title, body) => /Just a moment|Attention Required|安全验证/i.test(title) ||
+    /challenge-form|Verify you are human|请验证您是真人/i.test(body);
+  const temporary = (status, title, body) => [502, 503, 504].includes(status) ||
+    (!status && /Bad Gateway|Service Unavailable|Gateway Timeout/i.test(title + ' ' + body));
+  const navigationStatus = () => performance.getEntriesByType('navigation')[0]?.responseStatus || 0;
+`;
+const shouldRetry = { evaluate: `(() => {
+  ${responseChecks}
+  const status = navigationStatus();
+  const body = document.body?.innerText || '';
   const url = new URL(location.href);
-  const page = Number(url.searchParams.get('page') || 0);
-  const pre = document.querySelector('pre');
-  if (url.origin !== 'https://linux.do' || url.pathname !== '/c/news/34.json' ||
-      url.searchParams.get('order') !== 'created' || !pre || document.contentType !== 'application/json') {
-    throw new Error('未收到前沿快讯 JSON，请检查 TAP 浏览器登录和验证状态。');
-  }
-  const list = JSON.parse(pre.textContent).topic_list;
-  if (!Array.isArray(list?.topics)) throw new Error('未收到分类列表，页码 ' + page);
-  for (const t of list.topics) {
-    if (![t.id, t.posts_count, t.views, t.like_count, t.category_id].every(Number.isSafeInteger) ||
-        t.posts_count < 1 || !t.title || !Number.isFinite(Date.parse(t.created_at)) ||
-        !Array.isArray(t.tags) || t.tags.some(tag => typeof tag.name !== 'string')) {
-      throw new Error('前沿快讯主题字段异常，页码 ' + page);
+  return url.origin + url.pathname === 'https://linux.do/c/news/34.json' &&
+    (status || document.contentType === 'text/html') && temporary(status, document.title, body) &&
+    !isChallenge(document.title, body) ? [true] : [];
+})()` };
+const blank = { navigate: 'about:blank' };
+const retryOnce = { foreach: { concurrency: 1, steps: [
+  blank, { evaluate: 'new Promise(resolve => setTimeout(resolve, 15000))' }, openList,
+] } };
+const retryTwice = { foreach: { concurrency: 1, steps: [
+  blank, { evaluate: 'new Promise(resolve => setTimeout(resolve, 30000))' }, openList,
+] } };
+
+const readTopics = `(async () => {
+  ${responseChecks}
+  const first = \${{ args.page }};
+  const limit = \${{ args.limit }};
+  const rows = new Map();
+  let page = first, stalled = 0;
+  while (rows.size < limit) {
+    const expected = new URL('${endpoint}');
+    if (page) expected.searchParams.set('page', page);
+    if (page !== first) await new Promise(resolve => setTimeout(resolve, 15000));
+
+    let list, detail;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 15000 * attempt));
+      const initial = page === first && attempt === 0;
+      let status, type, title, body, challenge = false, actual;
+      if (initial) {
+        actual = new URL(location.href);
+        status = navigationStatus();
+        type = document.contentType;
+        title = document.title;
+        body = document.querySelector('pre')?.textContent ?? document.body?.innerText ?? '';
+      } else {
+        try {
+          const res = await fetch(expected.href, {
+            credentials: 'same-origin', mode: 'same-origin', cache: 'no-store',
+            headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(20000),
+          });
+          actual = new URL(res.url);
+          status = res.status;
+          type = res.headers.get('content-type')?.split(';')[0].trim() || '';
+          challenge = res.headers.get('cf-mitigated') === 'challenge';
+          body = await res.text();
+          title = type === 'text/html' ? body.match(/<title[^>]*>([^<]*)<\\/title>/i)?.[1] : '';
+        } catch (error) {
+          if (attempt < 2) continue;
+          throw new Error('前沿快讯 page=' + page + ' 网络读取失败 (' + error.name +
+            ')，已取 ' + rows.size + ' 条。' + (detail ? ' 上次响应 ' + detail : ''));
+        }
+      }
+      title = (title || '').replace(/\\s+/g, ' ').trim().slice(0, 100);
+      detail = 'page=' + page + ' HTTP ' + (status || '未知') + ' ' + type +
+        ' 标题=' + (title || '无') + ' 已取 ' + rows.size + ' 条';
+      const html = type === 'text/html';
+      if (challenge || (html && isChallenge(title, body))) {
+        throw new Error(detail + '，请在 TAP 有头浏览器中完成人机验证。');
+      }
+      if (status === 401 || actual.pathname.startsWith('/login')) {
+        throw new Error(detail + '，请在 TAP 有头浏览器中登录。');
+      }
+      if (status === 403) throw new Error(detail + '，访问被拒绝。');
+      if (status === 429) throw new Error(detail + '，请求受限，请稍后重试。');
+      if (actual.origin !== expected.origin || actual.pathname !== expected.pathname ||
+          actual.searchParams.get('order') !== 'created' ||
+          (actual.searchParams.get('page') ?? '0') !== String(page)) {
+        throw new Error(detail + '，分类地址或页码不符。');
+      }
+      if (temporary(status, title, html ? body : '')) {
+        if (!initial && attempt < 2) continue;
+        throw new Error(detail + '，网关或上游服务异常，已退避重试 2 次。');
+      }
+      if ((status && status !== 200) || type !== 'application/json') {
+        throw new Error(detail + '，未收到可用的分类 JSON。');
+      }
+      try { list = JSON.parse(body)?.topic_list; }
+      catch { throw new Error(detail + '，分类 JSON 解析失败。'); }
+      if (!Array.isArray(list?.topics)) throw new Error(detail + '，缺少 topic_list.topics。');
+      break;
     }
-  }
-  if (list.more_topics_url) {
-    const next = new URL(list.more_topics_url, url.origin);
-    if (next.origin !== url.origin || next.pathname !== '/c/news/34' ||
+
+    const before = rows.size;
+    for (const t of list.topics) {
+      if (!t || ![t.id, t.posts_count, t.views, t.like_count, t.category_id].every(Number.isSafeInteger) ||
+          t.posts_count < 1 || typeof t.title !== 'string' || !t.title || !Number.isFinite(Date.parse(t.created_at)) ||
+          !Array.isArray(t.tags) || t.tags.some(tag => typeof tag?.name !== 'string')) {
+        throw new Error(detail + '，主题字段异常。');
+      }
+      if (!rows.has(t.id)) rows.set(t.id, {
+        id: t.id, title: t.title, url: 'https://linux.do/t/topic/' + t.id,
+        createdAt: t.created_at, viewCount: t.views, postCount: t.posts_count,
+        replyCount: t.posts_count - 1, likeCount: t.like_count,
+        tags: t.tags.map(tag => tag.name), categoryId: t.category_id,
+      });
+    }
+    if (!list.more_topics_url) break;
+    let next;
+    try { next = new URL(list.more_topics_url, expected.origin); }
+    catch { throw new Error(detail + '，分页链接无效。'); }
+    if (next.origin !== expected.origin || next.pathname !== '/c/news/34' ||
         next.searchParams.get('order') !== 'created' || next.searchParams.get('page') !== String(page + 1)) {
-      throw new Error('前沿快讯分页地址异常，已停止。');
+      throw new Error(detail + '，分页地址或页码异常。');
     }
-    if (!list.topics.length) throw new Error('分页未返回新主题，页码 ' + page);
+    stalled = rows.size === before ? stalled + 1 : 0;
+    if (!list.topics.length || stalled > 1) throw new Error(detail + '，分页没有返回新主题。');
+    page++;
   }
-  return { page, topics: list.topics, more: Boolean(list.more_topics_url) };
+  return [...rows.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 })()`;
 
 export default {
@@ -61,70 +159,8 @@ export default {
   },
   columns: ['id', 'title', 'createdAt', 'viewCount', 'replyCount', 'likeCount', 'tags', 'url'],
   pipeline: [
-    { navigate: {
-      url: 'https://linux.do/c/news/34.json?order=created${{ args.page ? "&page=" + args.page : "" }}',
-      headers,
-    } },
-    { evaluate: { code: readPage, as: 'first' } },
-    { evaluate: `(() => {
-      const size = \${{ data.topics.length }};
-      const page = \${{ data.page }};
-      if (page !== \${{ args.page }}) throw new Error('前沿快讯起始页与请求不符。');
-      if (!\${{ data.more }} || size >= \${{ args.limit }}) return [];
-      return Array.from({ length: Math.ceil(\${{ args.limit }} / size) - 1 }, (_, i) => page + i + 1);
-    })()` },
-    { foreach: {
-      concurrency: 1,
-      steps: [
-        { evaluate: `(async () => {
-          const previous = ${readPage};
-          if (!previous.more) return [];
-          if (previous.page + 1 !== \${{ item }}) throw new Error('前沿快讯分页不连续。');
-          await new Promise(resolve => setTimeout(resolve, 15000));
-          return [previous.page + 1];
-        })()` },
-        { foreach: {
-          concurrency: 1,
-          steps: [
-            { navigate: { url: 'https://linux.do/c/news/34.json?order=created&page=${{ item }}', headers } },
-            { evaluate: readPage },
-          ],
-        } },
-      ],
-    } },
-    { evaluate: `(() => {
-      const pages = JSON.parse(\${{ JSON.stringify(JSON.stringify([state.first, ...data.flat()])) }});
-      const rows = new Map();
-      let expected = \${{ args.page }};
-      for (const {page, topics} of pages) {
-        if (page !== expected++) throw new Error('前沿快讯页码与请求不符。');
-        const before = rows.size;
-        for (const topic of topics) if (!rows.has(topic.id)) rows.set(topic.id, topic);
-        if (topics.length && before === rows.size) throw new Error('分页未返回新主题，页码 ' + page);
-      }
-      if (rows.size < \${{ args.limit }} && pages.at(-1).more) {
-        throw new Error('前沿快讯分页数据发生变化，去重后数量不足，请重试。');
-      }
-      return Array.from(rows.values()).sort((a,b) => Date.parse(b.created_at) - Date.parse(a.created_at));
-    })()` },
-    { map: {
-      id: '${{ item.id }}',
-      title: '${{ item.title }}',
-      url: 'https://linux.do/t/topic/${{ item.id }}',
-      createdAt: '${{ item.created_at }}',
-      viewCount: '${{ item.views }}',
-      postCount: '${{ item.posts_count }}',
-      replyCount: '${{ item.posts_count - 1 }}',
-      likeCount: '${{ item.like_count }}',
-      tags: '${{ JSON.stringify(item.tags.map(tag => tag.name)) }}',
-      categoryId: '${{ item.category_id }}',
-    } },
-    // TAP 0.1.9 renders map templates as strings. Restore the JSON schema types.
-    { evaluate: `JSON.parse(\${{ JSON.stringify(JSON.stringify(data)) }}).map(row => ({
-      ...row, id: Number(row.id), categoryId: Number(row.categoryId), viewCount: Number(row.viewCount),
-      postCount: Number(row.postCount), replyCount: Number(row.replyCount), likeCount: Number(row.likeCount),
-      tags: JSON.parse(row.tags),
-    }))` },
+    openList, shouldRetry, retryOnce, shouldRetry, retryTwice,
+    { evaluate: readTopics },
     { limit: '${{ args.limit }}' },
   ],
 };
